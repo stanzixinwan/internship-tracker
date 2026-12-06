@@ -1,9 +1,14 @@
 # Internship Tracker（每日自动扫描 + 写入 Google Sheet）
 
-这套脚本每天自动检查 [SimplifyJobs/Summer2027-Internships](https://github.com/SimplifyJobs/Summer2027-Internships)，
-按关键词筛选出匹配的岗位，去重后追加写入 Google Sheet。全程跑在 GitHub Actions 。
+GitHub Actions 每天扫描以下来源，按现有关键词和日期规则发现岗位，再去重写入 Google Sheet。
 
-**这套东西只负责“发现 + 记录”，不会帮你注册账号、过验证码或提交申请**
+- [SimplifyJobs Summer 2027](https://github.com/SimplifyJobs/Summer2027-Internships)
+- [Vansh Summer 2027](https://github.com/vanshb03/Summer2027-Internships)
+- [SpeedyApply SWE](https://github.com/speedyapply/2027-SWE-College-Jobs) 和 [SpeedyApply AI](https://github.com/speedyapply/2027-AI-College-Jobs) 的美国实习列表
+
+脚本先比对雇主职位 ID 和去掉跟踪参数的链接，缺少 ID 时再用公司、标题和地点辅助匹配。它会比对已有行和同一轮扫到的岗位，并把新行插在表头下面。能识别的雇主职位 ID 会写到 `Job ID`，同一轮发现该岗位的来源会写到 `Source`。历史行和已有申请状态继续保留。
+
+每日 LLM 任务可用 `Link` 打开雇主 JD，复核实习季、学历、工作授权和 sponsorship。`Notes` 中的 `Source tag` 来自上游列表，可作为复核线索。脚本只向 Vansh 的短链服务读取跳转目标。
 
 ---
 
@@ -15,6 +20,7 @@
 your-repo/
 ├── config.py
 ├── fetch_internships.py
+├── posting_identity.py
 ├── requirements.txt
 └── .github/
     └── workflows/
@@ -74,16 +80,13 @@ your-repo/
 
 - **`KEYWORDS`**：关键词列表，决定哪些岗位算匹配，按你的方向随便加减
   （比如想收窄到纯机器人方向，可以去掉 `"ai"` `"machine learning"` 这些太宽泛的词）。
-- **`EXCLUDE_PHD_ONLY`**：默认 `True`，丢掉标题里只要 PhD 的岗位；`MS/PhD` 这类仍然会保留。改成 `False` 就不过滤。
 - **`EXCLUDE_ROLE_KEYWORDS`**：标题里出现这些词就丢掉，默认排除嵌入式（`embedded`）。
 - **`EXCLUDE_COOP`**：默认 `True`，丢掉 co-op / Intern/Co-op。改成 `False` 就不过滤。
-- **`EXCLUDE_US_CITIZEN`**：默认 `True`，丢掉 README 里标了 🇺🇸（Requires U.S. Citizenship）的岗位。
 - **`EXCLUDE_COMPANIES`**：按公司名整词排除。
 - **`EXCLUDE_LOCATIONS`**：按地点排除，默认丢掉只在 UK 或 Canada 的岗位。同时写了美国地点的会保留。
-- **`MAX_AGE_DAYS`**：只保留发布在多少天以内的岗位，默认 14 天，改成 `None` 就是不限制。
-- **`SHEET_HEADERS`**：写入表格的列名，如果你的表格已经有自己的表头，把这行改成一致的顺序即可。
-- **`REPO_README_URL`**：想换成扫描 `Summer2026-Internships`、`New-Grad-Positions` 等其他
-  SimplifyJobs 仓库，把这个链接换成对应仓库的 raw README 地址即可，脚本逻辑不用改。
+- **`MAX_AGE_DAYS`**：只保留发布在多少天以内的岗位，默认 2 天，改成 `None` 就是不限制。
+- **`SHEET_HEADERS`**：写入列名。脚本按现有表头定位，缺少的列会加到右侧。
+- **`SOURCES`**：扫描来源名称、README 地址和解析格式。
 
 ---
 
@@ -92,5 +95,4 @@ your-repo/
 - **Action 跑失败，提示 `Missing GOOGLE_SERVICE_ACCOUNT_JSON`**：Secret 没配对，检查名字拼写和是否粘贴了完整 JSON。
 - **提示权限不足 / 403**：Google Sheet 没有分享给服务账号邮箱，回到第 2 步检查。
 - **表格里一行没写进去，但日志显示 `Found N postings`**：可能是 `SHEET_TAB` 名字和你表格里实际的 tab 名对不上。
-- **README 结构变了导致找不到分区（`Sections found` 是空的）**：SimplifyJobs 偶尔会调整标题文字或 emoji，
-  去 [仓库页面](https://github.com/SimplifyJobs/Summer2027-Internships) 对照 `SECTION_HEADERS` 里的文字更新一下即可。
+- **某个来源扫描失败**：日志会记录来源和错误，脚本继续扫描其余来源。所有来源都失败时，本轮任务报错。

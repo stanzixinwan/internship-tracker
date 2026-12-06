@@ -1,12 +1,12 @@
 # Tunable settings for fetch_internships.py. This is the file to edit
 # when you want to change keywords, filters, sheet columns, or the source list.
 
-# "dev" is this repo's default branch (check github.com/SimplifyJobs/Summer2027-Internships
-# if that ever changes). Swap the repo name for Summer2026-Internships, New-Grad-Positions,
-# etc. to track a different list with the same script.
-REPO_README_URL = (
-    "https://raw.githubusercontent.com/SimplifyJobs/"
-    "Summer2027-Internships/dev/README.md"
+RAW_GITHUB = "https://raw.githubusercontent.com"
+SOURCES = (
+    ("SimplifyJobs", f"{RAW_GITHUB}/SimplifyJobs/Summer2027-Internships/dev/README.md", "simplify"),
+    ("SpeedyApply SWE", f"{RAW_GITHUB}/speedyapply/2027-SWE-College-Jobs/main/README.md", "speedy"),
+    ("SpeedyApply AI", f"{RAW_GITHUB}/speedyapply/2027-AI-College-Jobs/main/README.md", "speedy"),
+    ("Vansh", f"{RAW_GITHUB}/vanshb03/Summer2027-Internships/dev/README.md", "vansh"),
 )
 
 # Section headers as they appear verbatim in the README. If SimplifyJobs
@@ -33,10 +33,6 @@ KEYWORDS = [
     "large language model", "distributed systems", "cuda", "gpu inference",
 ]
 
-# Drop roles that look PhD-only. Titles that also mention MS / Master's
-# (e.g. "Software Engineer Intern - MS/PhD") are kept.
-EXCLUDE_PHD_ONLY = True
-
 # Drop roles whose title contains any of these (case-insensitive).
 # "embedded" covers embedded system / software / engineer / firmware.
 EXCLUDE_ROLE_KEYWORDS = [
@@ -48,10 +44,6 @@ EXCLUDE_ROLE_KEYWORDS = [
 # Drop co-op / coop titles, including "Intern/Co-op". Matched as a whole
 # term on the role only, so company names like PricewaterhouseCoopers stay.
 EXCLUDE_COOP = True
-
-# Drop postings tagged 🇺🇸 in the README ("Requires U.S. Citizenship").
-# Continuation rows (↳) inherit the flag from the company row above.
-EXCLUDE_US_CITIZEN = True
 
 # Drop every posting from these companies (matched as a whole word on the
 # company name). RTX and AMD require U.S. citizenship even when the README
@@ -83,11 +75,14 @@ MAX_AGE_DAYS = 2
 SHEET_HEADERS = [
     "Company", "Role / Title", "Date Applied", "Status", "Job ID",
     "Link", "OA", "Interview Stage", "Referral", "Location", "Notes",
-    "Date Posted",
+    "Date Posted", "Source",
 ]
 
 DEFAULT_STATUS = "\u5f85\u6295\u9012"  # "To apply" -- change to English if you prefer
 
-FIRE_EMOJI = "\U0001F525"            # 🔥 FAANG+
+FIRE_EMOJI = "🔥"
+NO_SPONSORSHIP_EMOJI = "🛂"
+CLOSED_EMOJI = "🔒"
+ADVANCED_DEGREE_EMOJI = "🎓"
 US_CITIZEN_EMOJI = "\U0001F1FA\U0001F1F8"  # 🇺🇸 Requires U.S. Citizenship
 SAME_COMPANY_MARK = "\u21b3"         # ↳

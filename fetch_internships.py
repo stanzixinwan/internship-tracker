@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """
-Daily scan of SimplifyJobs/Summer2027-Internships for postings that match a
-configurable set of keywords, with new matches appended to a Google Sheet.
+Scan internship lists for new postings and add them to a Google Sheet.
 
 Required environment variables (set as GitHub Actions secrets):
   GOOGLE_SERVICE_ACCOUNT_JSON  - full contents of your service account key file (JSON)
@@ -22,63 +21,42 @@ import re
 import sys
 import json
 import datetime
+from urllib.parse import urljoin, urlsplit
+
 import requests
 from bs4 import BeautifulSoup
 
 from config import (
-    REPO_README_URL,
+    SOURCES,
     SECTION_HEADERS,
     KEYWORDS,
-    EXCLUDE_PHD_ONLY,
     EXCLUDE_ROLE_KEYWORDS,
     EXCLUDE_COOP,
-    EXCLUDE_US_CITIZEN,
     EXCLUDE_COMPANIES,
     EXCLUDE_LOCATIONS,
     MAX_AGE_DAYS,
     SHEET_HEADERS,
     DEFAULT_STATUS,
+    ADVANCED_DEGREE_EMOJI,
+    CLOSED_EMOJI,
     FIRE_EMOJI,
+    NO_SPONSORSHIP_EMOJI,
     US_CITIZEN_EMOJI,
     SAME_COMPANY_MARK,
 )
+from posting_identity import PostingIndex, link_identity, posting_key
 
 # ---------------------------------------------------------------------------
 # FETCH + PARSE
 # ---------------------------------------------------------------------------
 
-def fetch_readme() -> str:
-    resp = requests.get(REPO_README_URL, timeout=30)
-    resp.raise_for_status()
-    return resp.text
-
-
 def split_sections(content: str) -> dict:
-    idxs = [(name, content.find(marker)) for name, marker in SECTION_HEADERS]
-    idxs.append(("__END__", len(content)))
-    sections = {}
-    for i in range(len(idxs) - 1):
-        name, start = idxs[i]
-        _, end = idxs[i + 1]
-        if start == -1:
-            continue  # section not found -- README structure may have changed
-        sections[name] = content[start:end]
-    return sections
-
-
-def is_phd_only(role: str) -> bool:
-    """True when the title asks for a PhD and does not also mention MS/Master's."""
-    text = role.lower().replace("ph.d.", "phd").replace("ph.d", "phd")
-    if "phd" not in text and "doctorate" not in text and "doctoral" not in text:
-        return False
-    # If the posting also accepts a master's (or bachelor's), it is not PhD-only.
-    also_accepts_non_phd = (
-        "ms/phd", "ms / phd", "ms or phd", "ms and phd",
-        "phd/ms", "phd / ms", "phd or ms", "phd and ms",
-        "master", "mba", "m.s.", "msc",
-        "bachelor", "undergrad", "bs/ms", "bs / ms",
+    starts = sorted(
+        (i, name) for name, marker in SECTION_HEADERS
+        if (i := content.find(marker)) >= 0
     )
-    return not any(token in text for token in also_accepts_non_phd)
+    ends = [i for i, _ in starts[1:]] + [len(content)]
+    return {name: content[start:end] for (start, name), end in zip(starts, ends)}
 
 
 def is_coop_role(role: str) -> bool:
@@ -162,78 +140,160 @@ def date_posted(today: datetime.date, age_days):
     return format_date(today - datetime.timedelta(days=age_days))
 
 
-def extract_rows(sections: dict) -> list:
-    results = []
-    for section_name, html in sections.items():
-        soup = BeautifulSoup(html, "html.parser")
-        last_company = None
-        last_requires_us_citizen = False
-        for row in soup.find_all("tr"):
-            cells = row.find_all("td")
-            if len(cells) < 5:
+SOURCE_FLAGS = {
+    NO_SPONSORSHIP_EMOJI: "No sponsorship",
+    US_CITIZEN_EMOJI: "U.S. citizenship required",
+    ADVANCED_DEGREE_EMOJI: "Advanced degree required",
+}
+
+
+def parse_vansh_age(value, today):
+    try:
+        posted = datetime.datetime.strptime(f"{value} {today.year}", "%b %d %Y").date()
+    except ValueError:
+        return None
+    if posted > today:
+        try:
+            posted = posted.replace(year=today.year - 1)
+        except ValueError:
+            return None
+    return (today - posted).days
+
+
+def raw_rows(content, source_format):
+    if source_format == "simplify":
+        for category, html in split_sections(content).items():
+            soup = BeautifulSoup(html, "html.parser")
+            yield category, (
+                cells[:5] for row in soup.find_all("tr")
+                if len(cells := row.find_all("td")) >= 5
+            )
+        return
+
+    if source_format == "vansh":
+        start = re.search(
+            r"^\| Company \| Role \| Location \| Application/Link \| Date Posted \|",
+            content, re.MULTILINE,
+        )
+        category = ""
+    else:
+        start = re.search(r"^## 2027 USA (SWE|AI) Internships\b", content, re.MULTILINE)
+        category = {"SWE": "Software Engineering", "AI": "Data Science, AI & ML"}.get(
+            start.group(1) if start else None, ""
+        )
+    if not start:
+        return
+
+    def markdown_rows():
+        for line in content[start.end():].splitlines():
+            if line.startswith("## "):
+                break
+            if not line.startswith("|") or not line.rstrip().endswith("|"):
                 continue
-            company_cell, role_cell, loc_cell, app_cell, age_cell = cells[:5]
+            fields = re.split(r"(?<!\\)\|", line.strip())[1:-1]
+            if source_format == "speedy" and len(fields) == 6:
+                del fields[3]  # Some SpeedyApply tables include a salary column.
+            if len(fields) == 5:
+                yield [BeautifulSoup(field.replace(r"\|", "|"), "html.parser") for field in fields]
 
-            company_text = company_cell.get_text(strip=True)
-            row_text = row.get_text(" ", strip=True)
-            row_requires_us = US_CITIZEN_EMOJI in row_text
+    yield category, markdown_rows()
 
-            if company_text in ("", SAME_COMPANY_MARK):
-                company = last_company
-                requires_us_citizen = last_requires_us_citizen or row_requires_us
-            else:
-                company = company_text.replace(FIRE_EMOJI, "").replace(US_CITIZEN_EMOJI, "").strip()
-                last_company = company
-                requires_us_citizen = row_requires_us
-                last_requires_us_citizen = row_requires_us
 
-            role = role_cell.get_text(strip=True)
-            location = loc_cell.get_text(strip=True)
-            age = age_cell.get_text(strip=True)
-            link_tag = app_cell.find("a")
-            link = link_tag["href"] if link_tag else ""
+def extract_rows(content, source_format, today):
+    recognized = False
+    results = []
+    for category, rows in raw_rows(content, source_format):
+        recognized = True
+        last_company = ""
+        for company_cell, role_cell, loc_cell, app_cell, date_cell in rows:
+            company_text = company_cell.get_text(" ", strip=True)
+            role = role_cell.get_text(" ", strip=True)
+            location = loc_cell.get_text(", " if source_format != "simplify" else " ", strip=True)
+            age = date_cell.get_text(" ", strip=True)
+            original_company = company_text
+            for marker in (*SOURCE_FLAGS, FIRE_EMOJI, CLOSED_EMOJI):
+                company_text = company_text.replace(marker, "").strip()
+            if company_text not in ("", SAME_COMPANY_MARK):
+                last_company = company_text
+            company = last_company
+            link_tag = app_cell.find("a", href=True)
+            marked_text = original_company + role + app_cell.get_text()
+            if not company or not role or not link_tag or CLOSED_EMOJI in marked_text:
+                continue
+            link = link_tag["href"]
+            if not link_identity(link)[0]:
+                continue
 
-            if not company or not role:
+            age_days = parse_vansh_age(age, today) if source_format == "vansh" else parse_age_to_days(age)
+            if MAX_AGE_DAYS is not None and age_days is not None and age_days > MAX_AGE_DAYS:
                 continue
 
             combined = f"{company} {role}".lower()
             if not any(kw in combined for kw in KEYWORDS):
                 continue
-
-            if EXCLUDE_PHD_ONLY and is_phd_only(role):
-                continue
-
-            if is_excluded_role(role):
-                continue
-
-            if EXCLUDE_US_CITIZEN and requires_us_citizen:
-                continue
-
-            if is_excluded_company(company):
-                continue
-
-            if is_excluded_location(location):
-                continue
-
-            age_days = parse_age_to_days(age)
-            if MAX_AGE_DAYS is not None and age_days is not None and age_days > MAX_AGE_DAYS:
+            if is_excluded_role(role) or is_excluded_company(company) or is_excluded_location(location):
                 continue
 
             results.append({
                 "company": company,
                 "role": role,
                 "location": location,
-                "category": section_name,
-                "age": age,
+                "category": category,
+                "flags": {label for marker, label in SOURCE_FLAGS.items()
+                          if marker in original_company + role},
                 "age_days": age_days,
                 "link": link,
             })
+    if not recognized:
+        raise ValueError("Could not find the expected internship table or headings.")
     return results
 
 
-# ---------------------------------------------------------------------------
-# 3. GOOGLE SHEETS
-# ---------------------------------------------------------------------------
+def resolve_vansh_link(link):
+    if urlsplit(link).hostname != "go.vansh.nyc":
+        return link
+    try:
+        # Read the shortener's Location header without fetching the employer's page.
+        with requests.get(link, timeout=8, allow_redirects=False, stream=True) as response:
+            if response.is_redirect:
+                destination = urljoin(link, response.headers["Location"])
+                if link_identity(destination)[0] and urlsplit(destination).hostname != "go.vansh.nyc":
+                    return destination
+    except requests.RequestException:
+        pass
+    print(f"Warning: could not resolve Vansh short link {link}.")
+    return link
+
+
+def collect_postings(today):
+    postings = []
+    successful_sources = 0
+    for source, url, source_format in SOURCES:
+        try:
+            response = requests.get(url, timeout=30)
+            response.raise_for_status()
+            entries = extract_rows(response.text, source_format, today)
+        except (requests.RequestException, ValueError) as error:
+            print(f"Warning: {source} scan failed: {error}")
+            continue
+        successful_sources += 1
+        print(f"{source}: {len(entries)} posting(s) after discovery filters.")
+        for posting in entries:
+            original_link = posting["link"]
+            link = resolve_vansh_link(original_link) if source_format == "vansh" else original_link
+            canonical, job_id = link_identity(link)
+            posting.update(
+                link=link,
+                links={canonical, link_identity(original_link)[0]},
+                job_id=job_id,
+                key=posting_key(posting["company"], posting["role"], posting["location"]),
+                sources={source},
+            )
+            postings.append(posting)
+    if not successful_sources:
+        raise RuntimeError("No internship sources could be scanned.")
+    return postings
+
 
 def get_sheets_service():
     from google.oauth2.service_account import Credentials
@@ -249,192 +309,125 @@ def get_sheets_service():
     return build("sheets", "v4", credentials=creds)
 
 
-def ensure_header(service, sheet_id: str, tab: str):
-    result = service.spreadsheets().values().get(
-        spreadsheetId=sheet_id, range=f"{tab}!A1:Z1"
-    ).execute()
-    existing = result.get("values", [[]])[0] if result.get("values") else []
-    if not existing:
-        header = SHEET_HEADERS
-    else:
-        missing = [h for h in SHEET_HEADERS if h not in existing]
-        if not missing:
-            return
-        header = existing + missing
-    service.spreadsheets().values().update(
-        spreadsheetId=sheet_id,
-        range=f"{tab}!A1",
-        valueInputOption="RAW",
-        body={"values": [header]},
-    ).execute()
+def sheet_state(service, sheet_id, tab):
+    sheets = service.spreadsheets()
+    meta = sheets.get(spreadsheetId=sheet_id, fields="sheets(properties)").execute()
+    properties = next((s["properties"] for s in meta["sheets"]
+                       if s["properties"]["title"] == tab), None)
+    if properties is None:
+        raise RuntimeError(f"Could not find a tab named {tab!r} in the spreadsheet.")
+    quoted_tab = "'" + tab.replace("'", "''") + "'"
+    values = sheets.values().get(
+        spreadsheetId=sheet_id, range=quoted_tab, valueRenderOption="UNFORMATTED_VALUE",
+    ).execute().get("values", [])
+    return properties, values
 
 
-def norm_text(value: str) -> str:
-    return " ".join((value or "").split()).casefold()
+def new_postings(postings, values):
+    index = PostingIndex()
+    if values:
+        columns = {name: i for i, name in enumerate(values[0])}
+        for row_number, row in enumerate(values[1:], start=2):
+            def cell(name):
+                column = columns.get(name, len(row))
+                return row[column] if column < len(row) else ""
+
+            link, job_id = link_identity(cell("Link"))
+            key = posting_key(cell("Company"), cell("Role / Title"), cell("Location"))
+            index.add({link}, job_id, key, row_number)
+
+    selected = {}
+    # Let a known employer ID win over a short link or a URL without an ID.
+    for posting in sorted(postings, key=lambda p: p["job_id"] is None):
+        links, job_id, key = (posting[field] for field in ("links", "job_id", "key"))
+        match = index.find(links, job_id, key)
+        if match is None:
+            match = -len(selected) - 1
+            selected[match] = posting
+        elif match in selected:
+            selected[match]["sources"].update(posting["sources"])
+            selected[match]["flags"].update(posting["flags"])
+        index.add(links, job_id, key, match)
+    return sorted(selected.values(), key=lambda p: (
+        p["age_days"] is None, p["age_days"] or 0,
+    ))
 
 
-def norm_link(url: str) -> str:
-    return (url or "").strip().rstrip("/")
+def sheet_row(posting, today):
+    notes = [posting["category"]] if posting["category"] else []
+    notes.extend(f"Source tag: {flag}" for flag in sorted(posting["flags"]))
+    return {
+        "Company": posting["company"],
+        "Role / Title": posting["role"],
+        "Status": DEFAULT_STATUS,
+        "Job ID": posting["job_id"][1] if posting["job_id"] else "",
+        "Link": posting["link"],
+        "Location": posting["location"],
+        "Notes": " | ".join(notes),
+        "Date Posted": date_posted(today, posting["age_days"]),
+        "Source": ", ".join(sorted(posting["sources"])),
+    }
 
 
-def posting_key(company: str, role: str, location: str) -> tuple:
-    return (norm_text(company), norm_text(role), norm_text(location))
+def write_postings(service, sheet_id, properties, values, postings, today):
+    header = values[0] if values else []
+    missing = [name for name in SHEET_HEADERS if name not in header]
+    columns = header + missing
+    gid = properties["sheetId"]
+    requests_body = []
 
+    def update_cells(row, column, data):
+        return {"updateCells": {
+            "start": {"sheetId": gid, "rowIndex": row, "columnIndex": column},
+            "rows": [
+                {"values": [{"userEnteredValue": {"stringValue": cell}} if cell else {}
+                            for cell in data_row]}
+                for data_row in data
+            ],
+            "fields": "userEnteredValue",
+        }}
 
-def _column_index(header: list, name: str) -> int:
-    if name in header:
-        return header.index(name)
-    if name in SHEET_HEADERS:
-        return SHEET_HEADERS.index(name)
-    return -1
-
-
-def _cell(row: list, index: int) -> str:
-    if index < 0 or len(row) <= index:
-        return ""
-    return row[index]
-
-
-def get_existing_postings(service, sheet_id: str, tab: str) -> tuple:
-    """Links plus company/role/location already on the sheet.
-
-    The same posting stays inside MAX_AGE_DAYS across daily runs, and its
-    apply link is not always identical the next day. Match both.
-    """
-    try:
-        result = service.spreadsheets().values().get(
-            spreadsheetId=sheet_id,
-            range=f"{tab}!A:Z",
-            valueRenderOption="UNFORMATTED_VALUE",
+    grid = properties["gridProperties"]
+    if len(columns) > grid["columnCount"]:
+        requests_body.append({"appendDimension": {
+            "sheetId": gid, "dimension": "COLUMNS", "length": len(columns) - grid["columnCount"],
+        }})
+    if missing:
+        requests_body.append(update_cells(0, len(header), [missing]))
+    if postings:
+        extra_rows = 1 + len(postings) - grid["rowCount"]
+        if extra_rows > 0:
+            requests_body.append({"appendDimension": {
+                "sheetId": gid, "dimension": "ROWS", "length": extra_rows,
+            }})
+        requests_body.append({"insertDimension": {
+            "range": {"sheetId": gid, "dimension": "ROWS", "startIndex": 1,
+                      "endIndex": 1 + len(postings)},
+            "inheritFromBefore": False,
+        }})
+        rows = [sheet_row(posting, today) for posting in postings]
+        requests_body.append(update_cells(1, 0, [
+            [row.get(column, "") for column in columns] for row in rows
+        ]))
+    if requests_body:
+        service.spreadsheets().batchUpdate(
+            spreadsheetId=sheet_id, body={"requests": requests_body},
         ).execute()
-    except Exception as e:
-        print(f"Warning: could not read existing sheet data ({e}); assuming empty.")
-        return set(), set()
 
-    values = result.get("values", [])
-    if not values:
-        return set(), set()
-
-    header = values[0]
-    link_col = _column_index(header, "Link")
-    company_col = _column_index(header, "Company")
-    role_col = _column_index(header, "Role / Title")
-    loc_col = _column_index(header, "Location")
-
-    links = set()
-    keys = set()
-    for row in values[1:]:
-        link = norm_link(_cell(row, link_col))
-        if link:
-            links.add(link)
-        key = posting_key(
-            _cell(row, company_col),
-            _cell(row, role_col),
-            _cell(row, loc_col),
-        )
-        if any(key):
-            keys.add(key)
-    return links, keys
-
-
-def get_sheet_gid(service, sheet_id: str, tab: str) -> int:
-    meta = service.spreadsheets().get(spreadsheetId=sheet_id).execute()
-    for s in meta["sheets"]:
-        if s["properties"]["title"] == tab:
-            return s["properties"]["sheetId"]
-    raise RuntimeError(f"Could not find a tab named {tab!r} in the spreadsheet.")
-
-
-def prepend_rows(service, sheet_id: str, tab: str, rows: list):
-    """Insert new rows directly below the header row (row 2), pushing
-    everything already there further down -- so the newest postings always
-    show up at the top of the sheet."""
-    if not rows:
-        return
-    gid = get_sheet_gid(service, sheet_id, tab)
-    n = len(rows)
-
-    # Row index 1 (0-based) == sheet row 2, i.e. right after the header row.
-    service.spreadsheets().batchUpdate(
-        spreadsheetId=sheet_id,
-        body={
-            "requests": [{
-                "insertDimension": {
-                    "range": {
-                        "sheetId": gid,
-                        "dimension": "ROWS",
-                        "startIndex": 1,
-                        "endIndex": 1 + n,
-                    },
-                    "inheritFromBefore": False,
-                }
-            }]
-        },
-    ).execute()
-
-    service.spreadsheets().values().update(
-        spreadsheetId=sheet_id,
-        range=f"{tab}!A2",
-        valueInputOption="RAW",
-        body={"values": rows},
-    ).execute()
-
-
-# ---------------------------------------------------------------------------
-# 4. MAIN
-# ---------------------------------------------------------------------------
 
 def main():
     sheet_id = os.environ.get("SHEET_ID")
     if not sheet_id:
         sys.exit("Missing SHEET_ID environment variable.")
     tab = os.environ.get("SHEET_TAB", "Sheet1")
-
-    print("Fetching README...")
-    content = fetch_readme()
-
-    print("Parsing sections...")
-    sections = split_sections(content)
-    if not sections:
-        sys.exit("Could not find any known sections -- the README format may have changed.")
-
-    print("Extracting matching postings...")
-    postings = extract_rows(sections)
-    print(f"Found {len(postings)} postings matching the keyword/age filter.")
+    today = datetime.date.today()
+    postings = collect_postings(today)
 
     service = get_sheets_service()
-    ensure_header(service, sheet_id, tab)
-    seen_links, seen_keys = get_existing_postings(service, sheet_id, tab)
-
-    today = datetime.date.today()
-    new_rows = []
-    for p in postings:
-        link = norm_link(p["link"])
-        key = posting_key(p["company"], p["role"], p["location"])
-        if (link and link in seen_links) or key in seen_keys:
-            continue
-        if link:
-            seen_links.add(link)
-        seen_keys.add(key)
-        new_rows.append([
-            p["company"],       # Company
-            p["role"],          # Role / Title
-            "",                 # Date Applied (fill in when you actually apply)
-            DEFAULT_STATUS,     # Status
-            "",                 # Job ID (not available from the README -- fill in manually)
-            p["link"],          # Link
-            "",                 # OA
-            "",                 # Interview Stage
-            "",                 # Referral
-            p["location"],      # Location
-            p["category"],      # Notes (section the posting was matched under)
-            date_posted(today, p["age_days"]),  # Date Posted
-        ])
-
-    skipped = len(postings) - len(new_rows)
-    print(f"{len(new_rows)} new posting(s) to add (skipped {skipped} already tracked).")
-    prepend_rows(service, sheet_id, tab, new_rows)
-    print("Done.")
+    properties, values = sheet_state(service, sheet_id, tab)
+    fresh = new_postings(postings, values)
+    print(f"{len(fresh)} new posting(s) to add ({len(postings) - len(fresh)} duplicates).")
+    write_postings(service, sheet_id, properties, values, fresh, today)
 
 
 if __name__ == "__main__":

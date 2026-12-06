@@ -7,6 +7,10 @@ on:
     - cron: "0 13 * * *"
   workflow_dispatch: {}   # adds a manual "Run workflow" button in the Actions tab
 
+concurrency:
+  group: internship-sheet-scan
+  cancel-in-progress: false
+
 jobs:
   scan:
     runs-on: ubuntu-latest
