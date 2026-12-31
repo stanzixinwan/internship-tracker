@@ -6,7 +6,9 @@ GitHub Actions 每天扫描以下来源，按现有关键词和日期规则发�
 - [Vansh Summer 2027](https://github.com/vanshb03/Summer2027-Internships)
 - [SpeedyApply SWE](https://github.com/speedyapply/2027-SWE-College-Jobs) 和 [SpeedyApply AI](https://github.com/speedyapply/2027-AI-College-Jobs) 的美国实习列表
 
-脚本先比对雇主职位 ID 和去掉跟踪参数的链接，缺少 ID 时再用公司、标题和地点辅助匹配。它会比对已有行和同一轮扫到的岗位，并把新行插在表头下面。能识别的雇主职位 ID 会写到 `Job ID`，同一轮发现该岗位的来源会写到 `Source`。历史行和已有申请状态继续保留。
+脚本按规范化的公司 + `Job ID`（同时读已有的独立 ID 列）以及去掉跟踪参数的链接去重；缺少 ID 时才用公司、标题和地点辅助匹配。它同时比对主表、可选的 `已移除岗位` 归档表及同一轮新岗位，避免重新加入已移除岗位。已知不同 ID 的同名岗位不合并。新行追加后整表按真实 `Date Posted`、`Date Found` 降序排列，未知日期在末尾，状态和备注随整行移动。
+
+`Date Posted` 仅表示经核实的雇主发布日期：脚本未访问雇主时留空；README 相对年龄推算值仅保存在 `Notes`，不冒充发布日期。`Date Found` 记录北京时间的本次首次发现日期，使用原生日期格式；历史日期保留并规范格式。能识别的雇主职位 ID 写到 `Job ID`，来源写到 `Source`。
 
 每日 LLM 任务可用 `Link` 打开雇主 JD，复核实习季、学历、工作授权和 sponsorship。`Notes` 中的 `Source tag` 来自上游列表，可作为复核线索。脚本只向 Vansh 的短链服务读取跳转目标。
 
@@ -57,6 +59,7 @@ your-repo/
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | 把第 1 步下载的 `.json` 文件**全部内容**粘贴进来 |
 | `SHEET_ID` | 你的表格 ID，即表格链接中 `/d/` 和 `/edit` 之间的那一串，例如 `1UiNZXJDNL-mZybGwLSwhMAtTCkgqrtkFp6w_zsdrlwI` |
 | `SHEET_TAB`（可选） | 要写入的工作表（tab）名称，不填默认是 `Sheet1` |
+| `SHEET_ARCHIVE_TAB`（可选环境变量） | 可选归档表，不填默认是 `已移除岗位`；不存在时跳过 |
 
 ### 4. 手动跑一次测试
 
@@ -96,3 +99,7 @@ your-repo/
 - **提示权限不足 / 403**：Google Sheet 没有分享给服务账号邮箱，回到第 2 步检查。
 - **表格里一行没写进去，但日志显示 `Found N postings`**：可能是 `SHEET_TAB` 名字和你表格里实际的 tab 名对不上。
 - **某个来源扫描失败**：日志会记录来源和错误，脚本继续扫描其余来源。所有来源都失败时，本轮任务报错。
+
+## 离线测试
+
+安装依赖后运行 `python -m unittest discover -v`。测试使用模拟 Sheet，不读取服务账号凭据，也不写入真实表格。每日扫描执行写入前自动运行这些测试。
