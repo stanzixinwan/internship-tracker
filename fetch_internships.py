@@ -8,6 +8,7 @@ Required environment variables (set as GitHub Actions secrets):
 
 Optional environment variables:
   SHEET_TAB                    - worksheet/tab name to write into (default: "Sheet1")
+  SHEET_ARCHIVE_TAB            - optional archive tab to index (default: "已移除岗位")
 
 Run locally for testing:
   pip install -r requirements.txt
@@ -22,9 +23,7 @@ import sys
 import json
 import datetime
 from urllib.parse import urljoin, urlsplit
-
-import requests
-from bs4 import BeautifulSoup
+from zoneinfo import ZoneInfo
 
 from config import (
     SOURCES,
@@ -44,7 +43,7 @@ from config import (
     US_CITIZEN_EMOJI,
     SAME_COMPANY_MARK,
 )
-from posting_identity import PostingIndex, link_identity, posting_key
+from posting_identity import AMBIGUOUS, PostingIndex, link_identity, posting_key
 
 # ---------------------------------------------------------------------------
 # FETCH + PARSE
@@ -161,6 +160,8 @@ def parse_vansh_age(value, today):
 
 
 def raw_rows(content, source_format):
+    from bs4 import BeautifulSoup
+
     if source_format == "simplify":
         for category, html in split_sections(content).items():
             soup = BeautifulSoup(html, "html.parser")
@@ -250,6 +251,8 @@ def extract_rows(content, source_format, today):
 
 
 def resolve_vansh_link(link):
+    import requests
+
     if urlsplit(link).hostname != "go.vansh.nyc":
         return link
     try:
@@ -266,6 +269,8 @@ def resolve_vansh_link(link):
 
 
 def collect_postings(today):
+    import requests
+
     postings = []
     successful_sources = 0
     for source, url, source_format in SOURCES:
@@ -309,11 +314,13 @@ def get_sheets_service():
     return build("sheets", "v4", credentials=creds)
 
 
-def sheet_state(service, sheet_id, tab):
+def sheet_state(service, sheet_id, tab, required=True):
     sheets = service.spreadsheets()
     meta = sheets.get(spreadsheetId=sheet_id, fields="sheets(properties)").execute()
     properties = next((s["properties"] for s in meta["sheets"]
                        if s["properties"]["title"] == tab), None)
+    if properties is None and not required:
+        return None, []
     if properties is None:
         raise RuntimeError(f"Could not find a tab named {tab!r} in the spreadsheet.")
     quoted_tab = "'" + tab.replace("'", "''") + "'"
@@ -323,24 +330,32 @@ def sheet_state(service, sheet_id, tab):
     return properties, values
 
 
-def new_postings(postings, values):
+def new_postings(postings, values, archived_values=()):
     index = PostingIndex()
-    if values:
-        columns = {name: i for i, name in enumerate(values[0])}
-        for row_number, row in enumerate(values[1:], start=2):
+    row_number = 1
+    for table in (values, archived_values):
+        if not table:
+            continue
+        columns = {name: i for i, name in enumerate(table[0])}
+        for row in table[1:]:
+            row_number += 1
+
             def cell(name):
                 column = columns.get(name, len(row))
                 return row[column] if column < len(row) else ""
 
             link, job_id = link_identity(cell("Link"))
             key = posting_key(cell("Company"), cell("Role / Title"), cell("Location"))
-            index.add({link}, job_id, key, row_number)
+            index.add({link}, job_id, key, row_number, explicit_id=cell("Job ID"))
 
     selected = {}
     # Let a known employer ID win over a short link or a URL without an ID.
     for posting in sorted(postings, key=lambda p: p["job_id"] is None):
         links, job_id, key = (posting[field] for field in ("links", "job_id", "key"))
         match = index.find(links, job_id, key)
+        if match is AMBIGUOUS:
+            print(f"Possible duplicate (no unique requisition): {posting['company']} / {posting['role']}")
+            continue
         if match is None:
             match = -len(selected) - 1
             selected[match] = posting
@@ -356,6 +371,9 @@ def new_postings(postings, values):
 def sheet_row(posting, today):
     notes = [posting["category"]] if posting["category"] else []
     notes.extend(f"Source tag: {flag}" for flag in sorted(posting["flags"]))
+    estimate = date_posted(today, posting["age_days"])
+    if estimate:
+        notes.append(f"Source date estimate: {estimate} (README listing age; not employer-verified)")
     return {
         "Company": posting["company"],
         "Role / Title": posting["role"],
@@ -364,9 +382,33 @@ def sheet_row(posting, today):
         "Link": posting["link"],
         "Location": posting["location"],
         "Notes": " | ".join(notes),
-        "Date Posted": date_posted(today, posting["age_days"]),
+        "Date Posted": "",
+        "Date Found": today,
         "Source": ", ".join(sorted(posting["sources"])),
     }
+
+
+SHEETS_DATE_EPOCH = datetime.date(1899, 12, 30)
+DATE_FORMAT = {"numberFormat": {"type": "DATE", "pattern": "mm/dd/yyyy"}}
+
+
+def date_cell(day):
+    return {
+        "userEnteredValue": {"numberValue": (day - SHEETS_DATE_EPOCH).days},
+        "userEnteredFormat": DATE_FORMAT,
+    }
+
+
+def read_legacy_date(value):
+    """Only recognize explicit, complete unambiguous formats; never invent dates."""
+    if not isinstance(value, str) or not value:
+        return None
+    for fmt in ("%m/%d/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.datetime.strptime(value.strip(), fmt).date()
+        except ValueError:
+            continue
+    return None
 
 
 def write_postings(service, sheet_id, properties, values, postings, today):
@@ -375,40 +417,69 @@ def write_postings(service, sheet_id, properties, values, postings, today):
     columns = header + missing
     gid = properties["sheetId"]
     requests_body = []
-
-    def update_cells(row, column, data):
-        return {"updateCells": {
-            "start": {"sheetId": gid, "rowIndex": row, "columnIndex": column},
-            "rows": [
-                {"values": [{"userEnteredValue": {"stringValue": cell}} if cell else {}
-                            for cell in data_row]}
-                for data_row in data
-            ],
-            "fields": "userEnteredValue",
-        }}
-
     grid = properties["gridProperties"]
-    if len(columns) > grid["columnCount"]:
+    used_columns = max(len(columns), max((len(row) for row in values), default=0))
+    if used_columns > grid["columnCount"]:
         requests_body.append({"appendDimension": {
-            "sheetId": gid, "dimension": "COLUMNS", "length": len(columns) - grid["columnCount"],
+            "sheetId": gid, "dimension": "COLUMNS",
+            "length": used_columns - grid["columnCount"],
         }})
     if missing:
-        requests_body.append(update_cells(0, len(header), [missing]))
-    if postings:
-        extra_rows = 1 + len(postings) - grid["rowCount"]
-        if extra_rows > 0:
-            requests_body.append({"appendDimension": {
-                "sheetId": gid, "dimension": "ROWS", "length": extra_rows,
-            }})
-        requests_body.append({"insertDimension": {
-            "range": {"sheetId": gid, "dimension": "ROWS", "startIndex": 1,
-                      "endIndex": 1 + len(postings)},
-            "inheritFromBefore": False,
+        requests_body.append({"updateCells": {
+            "start": {"sheetId": gid, "rowIndex": 0, "columnIndex": len(header)},
+            "rows": [{"values": [{"userEnteredValue": {"stringValue": name}}
+                                 for name in missing]}],
+            "fields": "userEnteredValue",
         }})
-        rows = [sheet_row(posting, today) for posting in postings]
-        requests_body.append(update_cells(1, 0, [
-            [row.get(column, "") for column in columns] for row in rows
-        ]))
+
+    # Preserve historical values; convert date strings into real Sheet dates so
+    # sorting is chronological even across years. No other cells are rewritten.
+    for row_number, row in enumerate(values[1:], start=1):
+        for name in ("Date Posted", "Date Found"):
+            col = columns.index(name)
+            if col >= len(row):
+                continue
+            parsed = read_legacy_date(row[col])
+            if parsed is not None:
+                requests_body.append({"updateCells": {
+                    "start": {"sheetId": gid, "rowIndex": row_number, "columnIndex": col},
+                    "rows": [{"values": [date_cell(parsed)]}],
+                    "fields": "userEnteredValue,userEnteredFormat.numberFormat",
+                }})
+
+    if postings:
+        rows = []
+        for posting in postings:
+            row = sheet_row(posting, today)
+            cells = []
+            for column in columns:
+                value = row.get(column, "")
+                if isinstance(value, datetime.date):
+                    cells.append(date_cell(value))
+                elif value:
+                    cells.append({"userEnteredValue": {"stringValue": str(value)}})
+                else:
+                    cells.append({})
+            rows.append({"values": cells})
+        # Append after the existing data instead of inserting at row 2.
+        # AppendCells automatically expands a sheet if necessary.
+        requests_body.append({"appendCells": {
+            "sheetId": gid, "rows": rows,
+            "fields": "userEnteredValue,userEnteredFormat.numberFormat",
+        }})
+
+    # Sort the complete row range atomically with appending. Use open-ended row
+    # bounds so a concurrent append cannot be silently excluded. Blank dates sort
+    # to the bottom. All status/notes/links and extra columns move with the row.
+    if len(values) > 1 or postings:
+        requests_body.append({"sortRange": {
+            "range": {"sheetId": gid, "startRowIndex": 1, "startColumnIndex": 0,
+                      "endColumnIndex": used_columns},
+            "sortSpecs": [
+                {"dimensionIndex": columns.index("Date Posted"), "sortOrder": "DESCENDING"},
+                {"dimensionIndex": columns.index("Date Found"), "sortOrder": "DESCENDING"},
+            ],
+        }})
     if requests_body:
         service.spreadsheets().batchUpdate(
             spreadsheetId=sheet_id, body={"requests": requests_body},
@@ -420,12 +491,16 @@ def main():
     if not sheet_id:
         sys.exit("Missing SHEET_ID environment variable.")
     tab = os.environ.get("SHEET_TAB", "Sheet1")
-    today = datetime.date.today()
+    today = datetime.datetime.now(ZoneInfo("Asia/Shanghai")).date()
     postings = collect_postings(today)
 
     service = get_sheets_service()
+    archive_tab = os.environ.get("SHEET_ARCHIVE_TAB", "已移除岗位")
+    _, archived = sheet_state(service, sheet_id, archive_tab, required=False) if archive_tab != tab else (None, [])
+    # Read active rows immediately before write; another writer may have updated
+    # statuses or reordered the sheet while sources were being scanned.
     properties, values = sheet_state(service, sheet_id, tab)
-    fresh = new_postings(postings, values)
+    fresh = new_postings(postings, values, archived)
     print(f"{len(fresh)} new posting(s) to add ({len(postings) - len(fresh)} duplicates).")
     write_postings(service, sheet_id, properties, values, fresh, today)
 
