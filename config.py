@@ -75,7 +75,7 @@ MAX_AGE_DAYS = 2
 SHEET_HEADERS = [
     "Company", "Role / Title", "Date Applied", "Status", "Job ID",
     "Link", "OA", "Interview Stage", "Referral", "Location", "Notes",
-    "Date Posted", "Source",
+    "Date Posted", "Source", "Date Found",
 ]
 
 DEFAULT_STATUS = "\u5f85\u6295\u9012"  # "To apply" -- change to English if you prefer
