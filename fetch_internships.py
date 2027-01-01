@@ -411,6 +411,48 @@ def read_legacy_date(value):
     return None
 
 
+def date_sort_value(value):
+    """Return a sortable date serial; unknown/malformed dates follow real dates."""
+    if isinstance(value, datetime.date):
+        return (value - SHEETS_DATE_EPOCH).days
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value if value > 0 else -1
+    parsed = read_legacy_date(value)
+    return (parsed - SHEETS_DATE_EPOCH).days if parsed is not None else -1
+
+
+def row_move_sort_requests(gid, keys):
+    """Stable descending sort of entire data rows, explicitly placing blanks last.
+
+    Sheets sortRange has placed blank (formatted) Date Posted cells ahead of
+    real serials in production. Plan moves of contiguous runs instead, without
+    writing guessed dates, helper cells, or existing application values.
+    Keys describe the latest read and the rows being appended in the same batch.
+    The header is not included. MoveDimension destinations are pre-removal indices.
+    """
+    current = list(range(len(keys)))
+    target = sorted(current, key=lambda row: keys[row], reverse=True)
+    requests = []
+    i = 0
+    while i < len(target):
+        if current[i] == target[i]:
+            i += 1
+            continue
+        j = current.index(target[i], i + 1)
+        length = 1
+        while j + length < len(current) and i + length < len(target) and current[j+length] == target[i+length]:
+            length += 1
+        requests.append({"moveDimension": {
+            "source": {"sheetId": gid, "dimension": "ROWS", "startIndex": j + 1,
+                       "endIndex": j + length + 1},
+            "destinationIndex": i + 1,
+        }})
+        current[i:i] = current[j:j+length]
+        del current[j+length:j+2*length]
+        i += length
+    return requests
+
+
 def write_postings(service, sheet_id, properties, values, postings, today):
     header = values[0] if values else []
     missing = [name for name in SHEET_HEADERS if name not in header]
@@ -447,10 +489,14 @@ def write_postings(service, sheet_id, properties, values, postings, today):
                     "fields": "userEnteredValue,userEnteredFormat.numberFormat",
                 }})
 
+    date_columns = [columns.index(name) for name in ("Date Posted", "Date Found")]
+    keys = [tuple(date_sort_value(row[col]) if col < len(row) else -1 for col in date_columns)
+            for row in values[1:]]
     if postings:
         rows = []
         for posting in postings:
             row = sheet_row(posting, today)
+            keys.append(tuple(date_sort_value(row.get(name, "")) for name in ("Date Posted", "Date Found")))
             cells = []
             for column in columns:
                 value = row.get(column, "")
@@ -468,18 +514,9 @@ def write_postings(service, sheet_id, properties, values, postings, today):
             "fields": "userEnteredValue,userEnteredFormat.numberFormat",
         }})
 
-    # Sort the complete row range atomically with appending. Use open-ended row
-    # bounds so a concurrent append cannot be silently excluded. Blank dates sort
-    # to the bottom. All status/notes/links and extra columns move with the row.
-    if len(values) > 1 or postings:
-        requests_body.append({"sortRange": {
-            "range": {"sheetId": gid, "startRowIndex": 1, "startColumnIndex": 0,
-                      "endColumnIndex": used_columns},
-            "sortSpecs": [
-                {"dimensionIndex": columns.index("Date Posted"), "sortOrder": "DESCENDING"},
-                {"dimensionIndex": columns.index("Date Found"), "sortOrder": "DESCENDING"},
-            ],
-        }})
+    # Move entire rows in the same batch as appending and date normalization.
+    # Keep missing dates genuinely blank; known dates are always first.
+    requests_body.extend(row_move_sort_requests(gid, keys))
     if requests_body:
         service.spreadsheets().batchUpdate(
             spreadsheetId=sheet_id, body={"requests": requests_body},

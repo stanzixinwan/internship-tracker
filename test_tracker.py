@@ -1,5 +1,6 @@
 """Offline regression tests, with synthetic posting data and no Sheets secrets."""
 import datetime as dt
+import random
 import unittest
 from copy import deepcopy
 from unittest.mock import patch
@@ -60,14 +61,16 @@ class FakeSheet:
             elif "appendCells" in req:
                 self.values.extend([[cell_value(c) for c in row["values"]]
                                     for row in req["appendCells"]["rows"]])
-            elif "sortRange" in req:
-                data = req["sortRange"]
-                first = data["range"]["startRowIndex"]
-                cols = [s["dimensionIndex"] for s in data["sortSpecs"]]
-                def key(row):
-                    return tuple((isinstance(row[c], (int, float)), row[c] if isinstance(row[c], (int, float)) else 0)
-                                 if c < len(row) else (False, 0) for c in cols)
-                self.values[first:] = sorted(self.values[first:], key=key, reverse=True)
+            elif "moveDimension" in req:
+                data = req["moveDimension"]
+                source = data["source"]
+                assert source["dimension"] == "ROWS"
+                start, end, dest = source["startIndex"], source["endIndex"], data["destinationIndex"]
+                chunk = self.values[start:end]
+                del self.values[start:end]
+                if dest > start:
+                    dest -= end - start
+                self.values[dest:dest] = chunk
             elif "appendDimension" not in req:
                 raise AssertionError(f"Unexpected request: {req}")
         return self
@@ -139,6 +142,20 @@ class DedupTests(unittest.TestCase):
                        url="https://careers.qualcomm.com/careers/job/446723037892")
         self.assertEqual(len(tracker.new_postings([distinct], [HEADERS], [HEADERS, old])), 1)
 
+    def test_dover_cross_domain_same_uuid_active_and_archive(self):
+        # Discovery link is the apply URL, historical tracker has the job URL.
+        old = existing_row(Company="Avary.ai", **{"Role / Title": "Full-Stack Software Engineer Intern",
+            "Job ID": ID1, "Link": f"https://jobs.dover.com/job/{ID1}", "Location": "Remote (International)"})
+        candidate = new(company="Avary.ai", place="USA", url=f"https://app.dover.io/apply/job/{ID1}/")
+        self.assertEqual(tracker.new_postings([candidate], [HEADERS, old]), [])
+        self.assertEqual(tracker.new_postings([candidate], [HEADERS], [HEADERS, old]), [])
+        # Same Dover posting UUID also survives company display alias differences.
+        alias = new(company="Avary AI", place="Remote US", url=f"https://app.dover.io/apply/job/{ID1}/")
+        self.assertEqual(tracker.new_postings([alias], [HEADERS, old]), [])
+        distinct = new(company="Avary.ai", place="USA", url=f"https://app.dover.io/apply/job/{ID2}/")
+        self.assertEqual(len(tracker.new_postings([distinct], [HEADERS, old])), 1)
+        self.assertEqual(link_identity(f"https://notdover.example/apply/job/{ID1}")[1], None)
+
     def test_merge_sources_within_scan(self):
         a = new(source="A")
         b = new(source="B", url=f"https://jobs.ashbyhq.com/example/{ID1}?utm_source=tracked")
@@ -182,7 +199,8 @@ class DateAndWriteTests(unittest.TestCase):
         self.assertEqual(len(svc.calls), 1)
         self.assertTrue(any("appendCells" in req for req in svc.calls[0]))
         self.assertFalse(any("insertDimension" in req for req in svc.calls[0]))
-        self.assertEqual(svc.calls[0][-1]["sortRange"]["range"]["endColumnIndex"], len(HEADERS))
+        self.assertTrue(any("moveDimension" in req for req in svc.calls[0]))
+        self.assertFalse(any("sortRange" in req for req in svc.calls[0]))
 
     def test_no_new_postings_still_sorts_and_preserves_native_date(self):
         day = (TODAY - tracker.SHEETS_DATE_EPOCH).days
@@ -194,6 +212,41 @@ class DateAndWriteTests(unittest.TestCase):
         self.assertEqual([row[0] for row in svc.values[1:]], ["Native", "Unknown"])
         self.assertEqual(svc.values[1][HEADERS.index("Date Posted")], day)
         self.assertFalse(any("updateCells" in req for req in svc.calls[0]))
+
+    def test_formatted_blank_dates_never_precede_real_dates(self):
+        # Reproduce the real scheduled run: unknown dates at the front and at
+        # the end, including ties; new discovered rows get actual Date Found.
+        day = (TODAY - tracker.SHEETS_DATE_EPOCH).days
+        rows = [HEADERS,
+            existing_row(Company="Blank A", **{"Date Found":day, "Status":"Applied", "Extra":"a"}),
+            existing_row(Company="Blank B", **{"Date Found":day-1, "Status":"Rejected", "Extra":"b"}),
+            existing_row(Company="Older", **{"Date Posted":day-10, "Date Found":day, "Extra":"c"}),
+            existing_row(Company="Newer", **{"Date Posted":day-2, "Date Found":day-1, "Extra":"d"}),
+            existing_row(Company="Blank C", **{"Date Found":day, "Extra":"e"}),
+            existing_row(Company="Unknown", **{"Extra":"f"})]
+        svc=FakeSheet(rows)
+        tracker.write_postings(svc,"fake",PROPERTIES,rows,[new()],TODAY)
+        self.assertEqual([r[0] for r in svc.values[1:]], ["Newer","Older","Blank A","Blank C","Example Co","Blank B","Unknown"])
+        for original in rows[1:]:
+            self.assertEqual(next(r for r in svc.values if r[0]==original[0]), original)
+        self.assertEqual(svc.values[5][HEADERS.index("Date Posted")], "")
+
+    def test_row_move_sort_preserves_stable_ties_randomized(self):
+        rng = random.Random(17)
+        for n in (1, 2, 5, 50, 850):
+            for _ in range(20):
+                keys = [(rng.choice((-1, 1, 2, 3, 5)), rng.choice((-1, 2, 4, 5))) for _ in range(n)]
+                current = list(range(n))
+                for request in tracker.row_move_sort_requests(1, keys):
+                    move = request["moveDimension"]
+                    source = move["source"]
+                    start, end = source["startIndex"] - 1, source["endIndex"] - 1
+                    dest = move["destinationIndex"] - 1
+                    self.assertLess(dest, start)
+                    part = current[start:end]
+                    del current[start:end]
+                    current[dest:dest] = part
+                self.assertEqual(current, sorted(range(n), key=lambda i: keys[i], reverse=True))
 
     def test_main_entry_uses_archive_and_dedup(self):
         old = existing_row(Company="Example Co", **{"Job ID": ID1, "Link": "https://example.invalid/jobs"})

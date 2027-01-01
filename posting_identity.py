@@ -50,6 +50,12 @@ def link_identity(url):
         match = re.match(rf"/[^/]+/({UUID})(?:/|$)", path, re.IGNORECASE)
         if match:
             return canonical, (host, match.group(1).lower())
+    if host in {"jobs.dover.com", "app.dover.io"}:
+        # Dover public job and application URLs use the same global posting UUID.
+        route = r"/job/" if host == "jobs.dover.com" else r"/apply/job/"
+        match = re.fullmatch(rf"{route}({UUID})", path, re.IGNORECASE)
+        if match:
+            return canonical, ("dover", match.group(1).lower())
     if host.endswith(".myworkdayjobs.com") and "/job/" in path.lower():
         # The title/locale/board can vary, but the tenant and requisition stay.
         match = re.search(r"_([a-z][a-z\d-]*\d)$", path.removesuffix("/apply"), re.IGNORECASE)
@@ -103,6 +109,8 @@ def board_ids(links, job_id):
                     "boards.eu.greenhouse.io", "job-boards.eu.greenhouse.io",
                     "jobs.smartrecruiters.com"}:
             identities.add((host.replace("job-boards.", "boards."), parts[0].casefold(), value))
+        elif host in {"jobs.dover.com", "app.dover.io"} and job_id[0] == "dover":
+            identities.add(("dover", value))
         elif host.endswith(".myworkdayjobs.com") or host in HOST_POSTING_PATHS or host.endswith(".icims.com"):
             # Qualcomm exposes the same requisitions on its branded and Eightfold domains.
             board = "careers.qualcomm.com" if host == "qualcomm.eightfold.ai" else host
