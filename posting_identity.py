@@ -10,6 +10,8 @@ UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 HOST_POSTING_PATHS = {
     "amazon.jobs": r"/jobs/(\d+)(?:/|$)",
     "apply.careers.microsoft.com": r"/careers/job/(\d+)(?:/|$)",
+    "careers.qualcomm.com": r"/careers/job/(\d+)(?:/|$)",
+    "qualcomm.eightfold.ai": r"/careers/job/(\d+)(?:/|$)",
     "lifeattiktok.com": r"/search/(\d+)(?:/|$)",
     "metacareers.com": r"/jobs/(\d+)(?:/|$)",
     "tesla.com": r"/careers/search/job/(?:[^/]*-)?(\d+)(?:/|$)",
@@ -102,7 +104,9 @@ def board_ids(links, job_id):
                     "jobs.smartrecruiters.com"}:
             identities.add((host.replace("job-boards.", "boards."), parts[0].casefold(), value))
         elif host.endswith(".myworkdayjobs.com") or host in HOST_POSTING_PATHS or host.endswith(".icims.com"):
-            identities.add((host, value))
+            # Qualcomm exposes the same requisitions on its branded and Eightfold domains.
+            board = "careers.qualcomm.com" if host == "qualcomm.eightfold.ai" else host
+            identities.add((board, value))
     return identities
 
 

@@ -117,6 +117,28 @@ class DedupTests(unittest.TestCase):
                           "Job ID": ID1, "Link": "https://example.invalid/jobs"})
         self.assertEqual(tracker.new_postings([new()], [HEADERS], [HEADERS, old]), [])
 
+    def test_qualcomm_cross_domain_archive_id(self):
+        # Official and Eightfold aliases refer to the exact same requisition,
+        # even when the title and location differ between discovery sources.
+        old = existing_row(Company="Qualcomm", **{
+            "Role / Title": "Government Technologies ML Intern",
+            "Job ID": "446723037891",
+            "Link": "https://qualcomm.eightfold.ai/careers/job/446723037891?ref=old",
+            "Location": "Boulder, CO San Diego, CA",
+        })
+        candidate = new(company="Qualcomm", role="QGOV Machine Learning Internship",
+                        place="San Diego, CA",
+                        url="https://careers.qualcomm.com/careers/job/446723037891")
+        self.assertEqual(tracker.new_postings([candidate], [HEADERS], [HEADERS, old]), [])
+        alias = new(company="Qualcomm Technologies", role="QGOV ML / AI",
+                    place="San Diego, CA",
+                    url="https://careers.qualcomm.com/careers/job/446723037891")
+        self.assertEqual(tracker.new_postings([alias], [HEADERS], [HEADERS, old]), [])
+        distinct = new(company="Qualcomm", role="QGOV Machine Learning Internship",
+                       place="San Diego, CA",
+                       url="https://careers.qualcomm.com/careers/job/446723037892")
+        self.assertEqual(len(tracker.new_postings([distinct], [HEADERS], [HEADERS, old])), 1)
+
     def test_merge_sources_within_scan(self):
         a = new(source="A")
         b = new(source="B", url=f"https://jobs.ashbyhq.com/example/{ID1}?utm_source=tracked")
